@@ -10,9 +10,7 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -23,222 +21,179 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
-import { logActivity } from "@/lib/activityLogger";
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreated: () => void;
+  issueId: string | null;
+  onAssigned: () => void;
 }
 
-const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
+const AssignIssueDialog = ({
+  open,
+  onOpenChange,
+  issueId,
+  onAssigned,
+}: Props) => {
   const { t } = useTranslation();
   const { user } = useAuth();
 
-  const [projects, setProjects] = useState<{ id: string; project_name: string }[]>([]);
+  const [users, setUsers] = useState<{ id: string; full_name: string }[]>([]);
+  const [assignee, setAssignee] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const [form, setForm] = useState({
-    issue_title: "",
-    issue_description: "",
-    project_id: "",
-    priority: "major",
-    category: "",
-  });
+  const isManager =
+    user?.role === "project_manager" || user?.role === "super_admin";
 
   useEffect(() => {
-    if (!open || !user) return;
+    if (!open || !user?.id) return;
 
     const load = async () => {
-      let q = supabase.from("projects").select("id, project_name");
+      if (!isManager) {
+        toast.error("Only project managers can assign issues.");
+        onOpenChange(false);
+        return;
+      }
+
+      let q = supabase
+        .from("users")
+        .select("id, full_name")
+        .eq("is_active", true)
+        .eq("role", "project_engineer");
 
       if (user.role !== "super_admin" && user.companyId) {
         q = q.eq("company_id", user.companyId);
       }
 
-      const { data } = await q;
-      setProjects(data ?? []);
+      const { data, error } = await q;
 
-      if (data && data.length && !form.project_id) {
-        setForm((f) => ({ ...f, project_id: data[0].id }));
+      if (error) {
+        toast.error(error.message);
+        return;
       }
+
+      setUsers(data ?? []);
     };
 
     void load();
-  }, [open, user, form.project_id]);
+  }, [open, user, isManager, onOpenChange]);
 
-  const onSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const onSubmit = async () => {
+    if (!isManager) {
+      toast.error("Only project managers can assign issues.");
+      return;
+    }
 
-    if (!form.issue_title || !form.project_id) {
-      toast.error("Title and project are required.");
+    if (!issueId || !assignee) {
+      toast.error("Choose an assignee.");
       return;
     }
 
     setSubmitting(true);
 
     try {
-      const selectedProject = projects.find((p) => p.id === form.project_id);
+      const { data: issue, error: readError } = await (
+        supabase.from("issues") as any
+      )
+        .select("feedback_id, issue_approved, reassignment_status")
+        .eq("feedback_id", issueId)
+        .maybeSingle();
 
-      const { data: issue, error } = await (supabase as any)
-        .from("issues")
-        .insert({
-          project_id: form.project_id,
-          feedback_id: null,
-          assigned_engineer: null,
-          issue_status: "open",
-          severity: form.priority,
-        })
-        .select("id, project_id, issue_status, severity")
-        .single();
+      if (readError) throw readError;
 
-      if (error) throw error;
-
-      if (user?.companyId) {
-        await logActivity({
-          companyId: user.companyId,
-          userId: user.id || null,
-          action: "created",
-          entityType: "issue",
-          entityId: issue.id,
-          description: `Created issue ${form.issue_title}`,
-          metadata: {
-            issue_title: form.issue_title,
-            issue_description: form.issue_description || null,
-            project_name: selectedProject?.project_name ?? null,
-            project_id: form.project_id,
-            severity: form.priority,
-            category: form.category || null,
-            status: "open",
-          },
-        });
+      if (!issue) {
+        throw new Error("Issue record was not found.");
       }
 
-      toast.success("Issue created.");
+      if (!issue.issue_approved) {
+        toast.error("Approve the issue first before assigning it.");
+        return;
+      }
 
-      setForm({
-        issue_title: "",
-        issue_description: "",
-        project_id: form.project_id,
-        priority: "major",
-        category: "",
-      });
+      const { error: updateError } = await (supabase.from("issues") as any)
+        .update({
+          assigned_to: assignee,
+          assigned_engineer: assignee,
+          issue_status: "assigned",
+          reassignment_status: "none",
+          reassignment_reason: null,
+        })
+        .eq("feedback_id", issueId);
 
+      if (updateError) throw updateError;
+
+      toast.success("Issue assigned.");
+      setAssignee("");
       onOpenChange(false);
-      onCreated();
+      onAssigned();
     } catch (err) {
-      toast.error((err as Error).message || "Failed to create issue.");
+      toast.error((err as Error).message || "Failed to assign.");
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+    <Dialog
+      open={open}
+      onOpenChange={(value) => {
+        onOpenChange(value);
+        if (!value) setAssignee("");
+      }}
+    >
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Create issue</DialogTitle>
+          <DialogTitle>{t("issues.assignTo")}</DialogTitle>
           <DialogDescription>
-            Log a new compliance or quality issue.
+            Pick a project engineer to own this approved issue.
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={onSubmit} className="space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="title">Title</Label>
-            <Input
-              id="title"
-              value={form.issue_title}
-              onChange={(e) =>
-                setForm({ ...form, issue_title: e.target.value })
-              }
-              required
-            />
-          </div>
+        <div className="space-y-1.5">
+          <Label>Assignee</Label>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="desc">Description</Label>
-            <Textarea
-              id="desc"
-              value={form.issue_description}
-              onChange={(e) =>
-                setForm({ ...form, issue_description: e.target.value })
-              }
-              rows={3}
-            />
-          </div>
+          <Select value={assignee} onValueChange={setAssignee}>
+            <SelectTrigger>
+              <SelectValue placeholder="Select engineer" />
+            </SelectTrigger>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>Project</Label>
-              <Select
-                value={form.project_id}
-                onValueChange={(v) => setForm({ ...form, project_id: v })}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select" />
-                </SelectTrigger>
-                <SelectContent>
-                  {projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.project_name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <SelectContent>
+              {users.length === 0 ? (
+                <div className="px-3 py-2 text-sm text-muted-foreground">
+                  No active project engineers found.
+                </div>
+              ) : (
+                users.map((u) => (
+                  <SelectItem key={u.id} value={u.id}>
+                    {u.full_name}
+                  </SelectItem>
+                ))
+              )}
+            </SelectContent>
+          </Select>
+        </div>
 
-            <div className="space-y-1.5">
-              <Label>Priority</Label>
-              <Select
-                value={form.priority}
-                onValueChange={(v) => setForm({ ...form, priority: v })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="critical">Critical</SelectItem>
-                  <SelectItem value="major">Major</SelectItem>
-                  <SelectItem value="minor">Minor</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+        <DialogFooter className="gap-2">
+          <Button
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={submitting}
+          >
+            {t("common.cancel")}
+          </Button>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="category">Category (optional)</Label>
-            <Input
-              id="category"
-              value={form.category}
-              onChange={(e) => setForm({ ...form, category: e.target.value })}
-              placeholder="e.g. Structural, MEP, Finishing"
-            />
-          </div>
-
-          <DialogFooter className="gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              disabled={submitting}
-            >
-              {t("common.cancel")}
-            </Button>
-
-            <Button
-              type="submit"
-              disabled={submitting || !projects.length}
-              className="bg-gradient-accent text-accent-foreground border-0"
-            >
-              {submitting && <Loader2 className="h-4 w-4 me-2 animate-spin" />}
-              {t("common.create")}
-            </Button>
-          </DialogFooter>
-        </form>
+          <Button
+            onClick={onSubmit}
+            disabled={submitting || !assignee}
+            className="bg-gradient-accent text-accent-foreground border-0"
+          >
+            {submitting && <Loader2 className="h-4 w-4 me-2 animate-spin" />}
+            {t("issues.assignTo")}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 };
 
-export default CreateIssueDialog;
+export default AssignIssueDialog;

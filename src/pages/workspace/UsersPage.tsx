@@ -47,7 +47,10 @@ const UsersPage = () => {
   const toggleActive = async (u: UserRow) => {
     setPendingId(u.id);
     const next = !u.is_active;
-    const { error } = await supabase.from("users").update({ is_active: next }).eq("id", u.id);
+    const { error } = await (supabase as any)
+  .from("users")
+  .update({ is_active: next })
+  .eq("id", u.id);
     setPendingId(null);
     if (error) { toast.error(error.message); return; }
     toast.success(next ? `${u.full_name} activated.` : `${u.full_name} deactivated.`);

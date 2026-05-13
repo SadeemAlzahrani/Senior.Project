@@ -3,6 +3,7 @@
 // then read role, company_id, and must_change_password from that row.
 
 import { supabase } from "@/integrations/supabase/client";
+import { setDate } from "date-fns";
 
 export type Role =
   | "super_admin"
@@ -28,7 +29,7 @@ export const roleHome = (role: Role): string => {
     case "company_admin":
       return "/workspace";
     case "project_manager":
-      return "/workspace/projects";
+      return "/workspace";
     case "project_engineer":
       return "/workspace/issues";
   }
@@ -85,11 +86,11 @@ export const loadAppUser = async (
   if (data.company_id) {
     const { data: company } = await supabase
       .from("companies")
-      .select("company_name")
+      .select("name")
       .eq("id", data.company_id)
       .single();
 
-    companyName = (company as any)?.company_name ?? null;
+    companyName = (company as any)?.name ?? null;
   }
 
   return {

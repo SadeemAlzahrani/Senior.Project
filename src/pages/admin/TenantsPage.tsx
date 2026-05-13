@@ -19,6 +19,7 @@ import PageHeader from "@/components/app/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { createAuditLog } from "@/lib/audit";
 import {
   Dialog,
   DialogContent,
@@ -109,7 +110,7 @@ const TenantsPage = () => {
   const loadTenants = async () => {
     setLoading(true);
 
-    const { data: comps, error } = await supabase
+    const { data: comps, error } = await (supabase as any)
       .from("companies")
       .select("*")
       .order("created_at", { ascending: false });
@@ -121,17 +122,17 @@ const TenantsPage = () => {
       return;
     }
 
-    const companies = (comps ?? []) as unknown as CompanyRow[];
+    const companies = (comps ?? []) as CompanyRow[];
 
     const enriched: Tenant[] = await Promise.all(
       companies.map(async (company) => {
         const [{ count: userCount }, { count: projectCount }] =
           await Promise.all([
-            supabase
+            (supabase as any)
               .from("users")
               .select("*", { count: "exact", head: true })
               .eq("company_id", company.id),
-            supabase
+            (supabase as any)
               .from("projects")
               .select("*", { count: "exact", head: true })
               .eq("company_id", company.id),
@@ -212,16 +213,33 @@ const TenantsPage = () => {
       return;
     }
 
+    const createdCompanyId =
+      data?.company?.id ?? data?.company_id ?? data?.tenant_id ?? null;
+
     toast.success("Tenant and company admin created successfully");
+
+    await createAuditLog({
+      tenant_id: createdCompanyId,
+      action: "company_created",
+      entity_type: "companies",
+      entity_id: createdCompanyId,
+      description: `Created company ${name.trim()}`,
+      metadata: {
+        company_name: name.trim(),
+        subscription_plan: plan,
+        admin_email: adminEmail.trim().toLowerCase(),
+      },
+    });
+
     resetForm();
     setOpen(false);
     await loadTenants();
   };
 
-  const handleSetTenantActive = async (active: boolean) => {
+  const handleSetTenantActive = async (isActive: boolean) => {
     if (!selectedTenant) return;
 
-    const actionLabel = active ? "reactivate" : "deactivate";
+    const actionLabel = isActive ? "reactivate" : "deactivate";
     const confirmed = window.confirm(
       `Are you sure you want to ${actionLabel} ${selectedTenant.name}?`
     );
@@ -230,9 +248,9 @@ const TenantsPage = () => {
 
     setTenantActionLoading(true);
 
-    const { error: companyError } = await supabase
+    const { error: companyError } = await (supabase as any)
       .from("companies")
-      .update({ is_active: active })
+      .update({ is_active: isActive })
       .eq("id", selectedTenant.id);
 
     if (companyError) {
@@ -241,9 +259,9 @@ const TenantsPage = () => {
       return;
     }
 
-    const { error: usersError } = await supabase
+    const { error: usersError } = await (supabase as any)
       .from("users")
-      .update({ is_active: active })
+      .update({ is_active: isActive })
       .eq("company_id", selectedTenant.id);
 
     setTenantActionLoading(false);
@@ -257,10 +275,24 @@ const TenantsPage = () => {
     }
 
     toast.success(
-      active
+      isActive
         ? `${selectedTenant.name} has been reactivated`
         : `${selectedTenant.name} has been deactivated`
     );
+
+    await createAuditLog({
+      tenant_id: selectedTenant.id,
+      action: isActive ? "tenant_reactivated" : "tenant_suspended",
+      entity_type: "companies",
+      entity_id: selectedTenant.id,
+      description: isActive
+        ? `Reactivated ${selectedTenant.name}`
+        : `Suspended ${selectedTenant.name}`,
+      metadata: {
+        company_name: selectedTenant.name,
+        is_active: isActive,
+      },
+    });
 
     setDetailsOpen(false);
     setSelectedTenant(null);
@@ -285,7 +317,7 @@ const TenantsPage = () => {
 
     setTenantActionLoading(true);
 
-    const { error } = await supabase
+    const { error } = await (supabase as any)
       .from("companies")
       .update({ subscription_plan: upgradePlan })
       .eq("id", selectedTenant.id);
@@ -300,6 +332,19 @@ const TenantsPage = () => {
     toast.success(
       `${selectedTenant.name} plan updated to ${planLabel[upgradePlan]}`
     );
+
+    await createAuditLog({
+      tenant_id: selectedTenant.id,
+      action: "plan_updated",
+      entity_type: "companies",
+      entity_id: selectedTenant.id,
+      description: `Updated ${selectedTenant.name} plan from ${planLabel[currentPlan]} to ${planLabel[upgradePlan]}`,
+      metadata: {
+        company_name: selectedTenant.name,
+        previous_plan: currentPlan,
+        new_plan: upgradePlan,
+      },
+    });
 
     setDetailsOpen(false);
     setSelectedTenant(null);
@@ -319,7 +364,7 @@ const TenantsPage = () => {
 
     setTenantActionLoading(true);
 
-    const { error } = await supabase
+    const { error } = await (supabase as any)
       .from("companies")
       .update({ mfa_required: enabled })
       .eq("id", selectedTenant.id);
@@ -336,6 +381,20 @@ const TenantsPage = () => {
         ? "2FA requirement enabled for this company"
         : "2FA requirement disabled for this company"
     );
+
+    await createAuditLog({
+      tenant_id: selectedTenant.id,
+      action: enabled ? "mfa_enabled" : "mfa_disabled",
+      entity_type: "companies",
+      entity_id: selectedTenant.id,
+      description: enabled
+        ? `Enabled MFA for ${selectedTenant.name}`
+        : `Disabled MFA for ${selectedTenant.name}`,
+      metadata: {
+        company_name: selectedTenant.name,
+        mfa_required: enabled,
+      },
+    });
 
     setSelectedTenant({
       ...selectedTenant,
@@ -361,7 +420,7 @@ const TenantsPage = () => {
 
     setTenantActionLoading(true);
 
-    const { error: usersError } = await supabase
+    const { error: usersError } = await (supabase as any)
       .from("users")
       .delete()
       .eq("company_id", selectedTenant.id);
@@ -372,7 +431,7 @@ const TenantsPage = () => {
       return;
     }
 
-    const { error: companyError } = await supabase
+    const { error: companyError } = await (supabase as any)
       .from("companies")
       .delete()
       .eq("id", selectedTenant.id);
@@ -385,6 +444,18 @@ const TenantsPage = () => {
     }
 
     toast.success(`${selectedTenant.name} has been terminated`);
+
+    await createAuditLog({
+      tenant_id: selectedTenant.id,
+      action: "tenant_terminated",
+      entity_type: "companies",
+      entity_id: selectedTenant.id,
+      description: `Terminated ${selectedTenant.name}`,
+      metadata: {
+        company_name: selectedTenant.name,
+      },
+    });
+
     setDetailsOpen(false);
     setSelectedTenant(null);
     await loadTenants();
@@ -469,6 +540,7 @@ const TenantsPage = () => {
                 <Label htmlFor="subscription-plan">Subscription Plan</Label>
                 <select
                   id="subscription-plan"
+                  title="Subscription plan"
                   value={plan}
                   onChange={(event) => setPlan(event.target.value as Plan)}
                   className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -554,9 +626,10 @@ const TenantsPage = () => {
 
                 const aiUsed = selectedTenant.projects * 12 + selectedTenant.users * 4;
                 const isAiUnlimited = limits.ai === "Unlimited";
-                const aiPercent = isAiUnlimited
-                  ? 0
-                  : Math.round((aiUsed / limits.ai) * 100);
+                const aiPercent =
+                  typeof limits.ai === "number"
+                    ? Math.round((aiUsed / limits.ai) * 100)
+                    : 0;
 
                 return (
                   <>
@@ -651,6 +724,7 @@ const TenantsPage = () => {
 
                       <div className="flex gap-2">
                         <select
+                        title="Upgrade subscription plan"
                           value={upgradePlan}
                           onChange={(event) =>
                             setUpgradePlan(event.target.value as Plan)
@@ -937,4 +1011,3 @@ const TenantsPage = () => {
 };
 
 export default TenantsPage;
-

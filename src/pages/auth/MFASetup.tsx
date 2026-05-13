@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
-import { ShieldCheck, Loader2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { ShieldCheck, Loader2 } from "lucide-react";
+
 import Logo from "@/components/Logo";
 import PreferenceToggles from "@/components/PreferenceToggles";
+
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { roleHome } from "@/lib/auth";
@@ -14,6 +17,7 @@ const MFASetup = () => {
 
   const [loading, setLoading] = useState(true);
   const [verifying, setVerifying] = useState(false);
+
   const [qrCode, setQrCode] = useState("");
   const [factorId, setFactorId] = useState("");
   const [challengeId, setChallengeId] = useState("");
@@ -21,58 +25,99 @@ const MFASetup = () => {
 
   useEffect(() => {
     const setupMFA = async () => {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
 
-      if (!session?.user?.email) {
-        navigate("/login", { replace: true });
-        return;
-      }
+        if (!session?.user?.email) {
+          navigate("/login", { replace: true });
+          return;
+        }
 
-      const { data: factorsData } = await supabase.auth.mfa.listFactors();
-      const existingFactor = factorsData?.totp?.find(
-        (factor) => factor.status === "verified"
-      );
+        const { data: factorsData } =
+          await supabase.auth.mfa.listFactors();
 
-      if (existingFactor) {
-        navigate("/mfa-verify", { replace: true });
-        return;
-      }
+        const verifiedFactor = factorsData?.totp?.find(
+          (factor) => factor.status === "verified"
+        );
 
-      const { data: enrollData, error: enrollError } =
-        await supabase.auth.mfa.enroll({
-          factorType: "totp",
-          friendlyName: "Bunyan AI Authenticator",
-        });
+        if (verifiedFactor) {
+          navigate("/mfa-verify", { replace: true });
+          return;
+        }
 
-      if (enrollError || !enrollData) {
-        toast.error(enrollError?.message || "Failed to start 2FA setup");
+        const unverifiedFactors =
+          factorsData?.totp?.filter(
+            (factor) => factor.status !== "verified"
+          ) ?? [];
+
+        for (const factor of unverifiedFactors) {
+          await supabase.auth.mfa.unenroll({
+            factorId: factor.id,
+          });
+        }
+
+        const { data: enrollData, error: enrollError } =
+          await supabase.auth.mfa.enroll({
+            factorType: "totp",
+            friendlyName: `Bunyan AI Authenticator ${Date.now()}`,
+          });
+
+        if (enrollError || !enrollData) {
+          toast.error(
+            enrollError?.message || "Failed to start 2FA setup"
+          );
+
+          setLoading(false);
+          return;
+        }
+
+        const { data: challengeData, error: challengeError } =
+          await supabase.auth.mfa.challenge({
+            factorId: enrollData.id,
+          });
+
+        if (challengeError || !challengeData) {
+          toast.error(
+            challengeError?.message || "Failed to create challenge"
+          );
+
+          setLoading(false);
+          return;
+        }
+
+        setFactorId(enrollData.id);
+
+        setQrCode(
+          decodeURIComponent(
+            enrollData.totp.qr_code.replace(
+              "data:image/svg+xml;utf8,",
+              ""
+            )
+          )
+        );
+
+        setChallengeId(challengeData.id);
+
         setLoading(false);
-        return;
-      }
+      } catch (error) {
+        console.error(error);
 
-      const { data: challengeData, error: challengeError } =
-        await supabase.auth.mfa.challenge({
-          factorId: enrollData.id,
-        });
+        toast.error(
+          "Something went wrong while setting up 2FA"
+        );
 
-      if (challengeError || !challengeData) {
-        toast.error(challengeError?.message || "Failed to create 2FA challenge");
         setLoading(false);
-        return;
       }
-
-      setFactorId(enrollData.id);
-      setQrCode(enrollData.totp.qr_code);
-      setChallengeId(challengeData.id);
-      setLoading(false);
     };
 
     void setupMFA();
   }, [navigate]);
 
-  const handleVerify = async (event: React.FormEvent) => {
+  const handleVerify = async (
+    event: React.FormEvent
+  ) => {
     event.preventDefault();
 
     if (!code.trim()) {
@@ -90,7 +135,11 @@ const MFASetup = () => {
 
     if (error) {
       setVerifying(false);
-      toast.error(error.message || "Invalid verification code");
+
+      toast.error(
+        error.message || "Invalid verification code"
+      );
+
       return;
     }
 
@@ -100,7 +149,9 @@ const MFASetup = () => {
 
     if (!user?.email) {
       setVerifying(false);
+
       navigate("/login", { replace: true });
+
       return;
     }
 
@@ -110,72 +161,95 @@ const MFASetup = () => {
       .eq("email", user.email)
       .maybeSingle();
 
-    toast.success("2FA has been enabled successfully");
+    const destination = roleHome(
+      (profile?.role ??
+        "project_engineer") as Parameters<
+        typeof roleHome
+      >[0]
+    );
+
+    toast.success(
+      "2FA has been enabled successfully"
+    );
+
     setVerifying(false);
 
-    toast.success("2FA verified successfully");
-setVerifying(false);
-
-const destination = roleHome(
-  (profile?.role ?? "project_engineer") as Parameters<typeof roleHome>[0]
-);
-
-navigate(destination, { replace: true });
+    navigate(destination, {
+      replace: true,
+    });
+  };
 
   return (
-    <div className="min-h-screen bg-background flex items-center justify-center p-6 relative">
-      <div className="absolute top-4 end-4">
+    <div className="relative flex min-h-screen items-center justify-center bg-background p-6">
+      <div className="absolute end-4 top-4">
         <PreferenceToggles />
       </div>
 
-      <div className="w-full max-w-md rounded-3xl border border-border bg-card p-8 shadow-card">
+      <div className="w-full max-w-lg rounded-3xl border border-border bg-card p-8 shadow-card">
         <div className="mb-8">
           <Logo />
         </div>
 
-        <div className="flex items-center gap-2 mb-2">
+        <div className="mb-3 flex items-center gap-2">
           <ShieldCheck className="h-5 w-5 text-accent" />
-          <h1 className="font-display font-bold text-2xl">
+
+          <h1 className="font-display text-2xl font-bold">
             Set up Two-Factor Authentication
           </h1>
         </div>
 
-        <p className="text-sm text-muted-foreground mb-6">
-          Scan the QR code using Google Authenticator or Microsoft Authenticator,
-          then enter the 6-digit code.
+        <p className="mb-6 text-sm leading-6 text-muted-foreground">
+          Scan the QR code using Google Authenticator
+          or Microsoft Authenticator, then enter the
+          6-digit verification code.
         </p>
 
         {loading ? (
           <div className="py-12 text-center text-muted-foreground">
-            <Loader2 className="h-6 w-6 mx-auto mb-3 animate-spin" />
+            <Loader2 className="mx-auto mb-3 h-6 w-6 animate-spin" />
+
             Preparing 2FA setup...
           </div>
         ) : (
-          <form onSubmit={handleVerify} className="space-y-5">
-            <div className="flex justify-center rounded-2xl border border-border bg-white p-4">
-              <img src={qrCode} alt="2FA QR Code" className="h-48 w-48" />
+          <form
+            onSubmit={handleVerify}
+            className="space-y-6"
+          >
+            <div className="flex justify-center rounded-3xl border border-border bg-white p-6">
+              <div
+                className="overflow-hidden rounded-2xl"
+                dangerouslySetInnerHTML={{
+                  __html: qrCode,
+                }}
+              />
             </div>
 
             <div className="space-y-2">
               <label className="text-sm font-medium">
                 Authentication Code
               </label>
+
               <Input
                 value={code}
-                onChange={(event) => setCode(event.target.value)}
+                onChange={(event) =>
+                  setCode(event.target.value)
+                }
                 placeholder="Enter 6-digit code"
                 inputMode="numeric"
                 maxLength={6}
-                className="h-11 rounded-xl text-center tracking-[0.35em]"
+                className="h-12 rounded-2xl text-center tracking-[0.4em]"
               />
             </div>
 
             <Button
               type="submit"
               disabled={verifying}
-              className="w-full h-11 rounded-full bg-gradient-accent text-accent-foreground"
+              className="h-12 w-full rounded-full bg-gradient-accent text-accent-foreground"
             >
-              {verifying && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+              {verifying && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+
               Verify & Continue
             </Button>
           </form>
@@ -184,9 +258,6 @@ navigate(destination, { replace: true });
     </div>
   );
 };
-}
 
 export default MFASetup;
-
-
 

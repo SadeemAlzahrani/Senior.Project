@@ -2,10 +2,29 @@ import { useEffect, useMemo, useState } from "react";
 import { Sparkles, Activity, TrendingUp, Building2 } from "lucide-react";
 import StatCard from "@/components/app/StatCard";
 import PageHeader from "@/components/app/PageHeader";
-import { monthlyAiUsage } from "@/lib/admin-data";
 import { supabase } from "@/integrations/supabase/client";
 
 const fmt = (n: number) => n.toLocaleString();
+
+type CompanyRow = {
+  id: string;
+  name: string;
+  subscription_plan: string | null;
+  is_active: boolean | null;
+};
+
+type ProjectRow = {
+  id: string;
+  company_id: string | null;
+};
+
+type FeedbackRow = {
+  id: string;
+  project_id: string | null;
+  created_at: string | null;
+  ai_analysis: unknown | null;
+  ai_status: string | null;
+};
 
 type TenantUsage = {
   id: string;
@@ -14,39 +33,189 @@ type TenantUsage = {
   monthlyAi: number;
 };
 
+type MonthlyUsage = {
+  month: string;
+  value: number;
+};
+
+const formatPlan = (plan?: string | null) => {
+  const value = plan || "starter";
+  return value.charAt(0).toUpperCase() + value.slice(1);
+};
+
+const isAnalyzed = (feedback: FeedbackRow) => {
+  const status = feedback.ai_status?.toLowerCase() || "";
+  return Boolean(feedback.ai_analysis) || ["completed", "analyzed", "done"].includes(status);
+};
+
+const getMonthKey = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+
+const getLast12Months = () => {
+  const months: MonthlyUsage[] = [];
+  const now = new Date();
+
+  for (let i = 11; i >= 0; i--) {
+    const date = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    months.push({
+      month: date.toLocaleString("en", { month: "short" }),
+      value: 0,
+    });
+  }
+
+  return months;
+};
+
 const UsagePage = () => {
   const [tenantUsage, setTenantUsage] = useState<TenantUsage[]>([]);
+  const [monthlyUsage, setMonthlyUsage] = useState<MonthlyUsage[]>(getLast12Months());
+  const [apiCalls24h, setApiCalls24h] = useState(0);
+  const [processingQueue, setProcessingQueue] = useState(0);
+  const [failedAnalyses, setFailedAnalyses] = useState(0);
+  const [growth, setGrowth] = useState(0);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const loadTenantUsage = async () => {
+    const loadUsage = async () => {
       setLoading(true);
 
-      const { data, error } = await supabase
-  .from("companies")
-  .select("id, name, plan")
-  .order("name", { ascending: true });
+      const now = new Date();
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+      const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const startOf24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-      if (error) {
-        console.error("Failed to load tenant usage:", error);
-        setTenantUsage([]);
-        setLoading(false);
-        return;
+      const [
+        companiesResult,
+        projectsResult,
+        feedbackResult,
+        activityResult,
+      ] = await Promise.all([
+        supabase
+          .from("companies")
+          .select("id, name, subscription_plan, is_active")
+          .order("name", { ascending: true }),
+      
+        supabase
+          .from("projects")
+          .select("id, company_id"),
+      
+        supabase
+          .from("feedback")
+          .select("id, project_id, created_at, ai_analysis, ai_status"),
+      
+        (supabase as any)
+          .from("activity_logs")
+          .select("id", { count: "exact", head: true })
+          .gte("created_at", startOf24h.toISOString())
+      ]);
+
+      if (companiesResult.error) {
+        console.error("Failed to load companies:", companiesResult.error);
       }
 
-      const mappedTenants: TenantUsage[] = (data ?? []).map((company) => ({
+      if (projectsResult.error) {
+        console.error("Failed to load projects:", projectsResult.error);
+      }
+
+      if (feedbackResult.error) {
+        console.error("Failed to load feedback:", feedbackResult.error);
+      }
+
+      if (activityResult.error) {
+        console.error("Failed to load activity logs:", activityResult.error);
+      }
+
+      const companies = (companiesResult.data ?? []) as CompanyRow[];
+      const projects = (projectsResult.data ?? []) as ProjectRow[];
+      const feedback = (feedbackResult.data ?? []) as unknown as FeedbackRow[];
+
+      const projectCompanyMap = new Map<string, string>();
+      projects.forEach((project) => {
+        if (project.id && project.company_id) {
+          projectCompanyMap.set(project.id, project.company_id);
+        }
+      });
+
+      const analyzedFeedback = feedback.filter(isAnalyzed);
+
+      const tenantCounts = new Map<string, number>();
+      companies.forEach((company) => tenantCounts.set(company.id, 0));
+
+      let currentMonthTotal = 0;
+      let lastMonthTotal = 0;
+
+      analyzedFeedback.forEach((item) => {
+        const dateValue = item.created_at
+        if (!dateValue || !item.project_id) return;
+
+        const date = new Date(dateValue);
+        const companyId = projectCompanyMap.get(item.project_id);
+
+        if (!companyId) return;
+
+        if (date >= startOfMonth) {
+          tenantCounts.set(companyId, (tenantCounts.get(companyId) ?? 0) + 1);
+          currentMonthTotal++;
+        }
+
+        if (date >= startOfLastMonth && date < startOfMonth) {
+          lastMonthTotal++;
+        }
+      });
+
+      const months = getLast12Months();
+      const monthIndexMap = new Map<string, number>();
+
+      for (let i = 11; i >= 0; i--) {
+        const date = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        monthIndexMap.set(getMonthKey(date), 11 - i);
+      }
+
+      analyzedFeedback.forEach((item) => {
+        const dateValue = item.created_at
+        if (!dateValue) return;
+
+        const date = new Date(dateValue);
+        const key = getMonthKey(date);
+        const index = monthIndexMap.get(key);
+
+        if (index !== undefined) {
+          months[index].value += 1;
+        }
+      });
+
+      const mappedTenants: TenantUsage[] = companies.map((company) => ({
         id: company.id,
         name: company.name,
-        plan: (company.subscription_plan ?? "starter")
-        .charAt(0).toUpperCase() + company.subscription_plan.slice(1),
-        monthlyAi: 0,
+        plan: formatPlan(company.subscription_plan),
+        monthlyAi: tenantCounts.get(company.id) ?? 0,
       }));
 
+      const queueCount = feedback.filter(
+        (item) => item.ai_status?.toLowerCase() === "processing"
+      ).length;
+
+      const failedCount = feedback.filter(
+        (item) => item.ai_status?.toLowerCase() === "failed"
+      ).length;
+
+      const growthValue =
+        lastMonthTotal === 0
+          ? currentMonthTotal > 0
+            ? 100
+            : 0
+          : Math.round(((currentMonthTotal - lastMonthTotal) / lastMonthTotal) * 100);
+
       setTenantUsage(mappedTenants);
+      setMonthlyUsage(months);
+      setApiCalls24h(activityResult.count ?? 0);
+      setProcessingQueue(queueCount);
+      setFailedAnalyses(failedCount);
+      setGrowth(growthValue);
       setLoading(false);
     };
 
-    loadTenantUsage();
+    loadUsage();
   }, []);
 
   const total = useMemo(
@@ -58,7 +227,7 @@ const UsagePage = () => {
     ? Math.round(total / tenantUsage.length)
     : 0;
 
-  const max = Math.max(...monthlyAiUsage.map((m) => m.value), 1);
+  const max = Math.max(...monthlyUsage.map((m) => m.value), 1);
 
   const sortedTenants = useMemo(
     () => [...tenantUsage].sort((a, b) => b.monthlyAi - a.monthlyAi),
@@ -79,15 +248,15 @@ const UsagePage = () => {
         <StatCard
           label="AI analyses (mo)"
           value={fmt(total)}
-          delta="Tracked from connected tenants"
+          delta="Analyzed feedback this month"
           icon={Sparkles}
           trend="neutral"
         />
 
         <StatCard
-          label="API calls (24h)"
-          value="0"
-          delta="Connect AI logs to activate"
+          label="System activity (24h)"
+          value={fmt(apiCalls24h)}
+          delta="Activity logs in last 24 hours"
           icon={Activity}
           trend="neutral"
         />
@@ -102,10 +271,10 @@ const UsagePage = () => {
 
         <StatCard
           label="Growth"
-          value="0%"
-          delta="Requires usage history"
+          value={`${growth}%`}
+          delta="Compared with last month"
           icon={TrendingUp}
-          trend="neutral"
+          trend={growth > 0 ? "up" : growth < 0 ? "down" : "neutral"}
         />
       </div>
 
@@ -115,24 +284,24 @@ const UsagePage = () => {
             AI processing trend
           </h2>
           <p className="text-sm text-muted-foreground">
-            Monthly analyses (thousands), last 12 months
+            Monthly analyzed feedback, last 12 months
           </p>
 
           <div className="mt-6 h-64 flex items-end gap-2 border-b border-border">
-            {monthlyAiUsage.map((m) => (
+            {monthlyUsage.map((m) => (
               <div
                 key={m.month}
                 className="flex-1 flex flex-col items-center gap-2"
               >
                 <span className="text-[10px] text-muted-foreground tabular-nums">
-                  {m.value}k
+                  {m.value}
                 </span>
 
                 <div
                   className="w-full bg-gradient-to-t from-accent to-accent/40 rounded-md hover:opacity-80 transition-smooth"
                   style={{
                     height: `${(m.value / max) * 220}px`,
-                    minHeight: "6px",
+                    minHeight: m.value === 0 ? "6px" : "14px",
                   }}
                 />
 
@@ -146,32 +315,32 @@ const UsagePage = () => {
 
         <div className="bg-card border border-border rounded-2xl shadow-card p-6">
           <h2 className="font-display font-semibold text-lg">System health</h2>
-          <p className="text-sm text-muted-foreground">Last 24 hours</p>
+          <p className="text-sm text-muted-foreground">Live database status</p>
 
           <dl className="mt-5 space-y-4 text-sm">
             <div className="flex justify-between">
-              <dt className="text-muted-foreground">Uptime</dt>
-              <dd className="font-semibold text-success">99.98%</dd>
+              <dt className="text-muted-foreground">Database</dt>
+              <dd className="font-semibold text-success">Connected</dd>
             </div>
 
             <div className="flex justify-between">
-              <dt className="text-muted-foreground">Avg latency</dt>
-              <dd className="font-semibold">142 ms</dd>
+              <dt className="text-muted-foreground">AI queue</dt>
+              <dd className="font-semibold">{processingQueue}</dd>
             </div>
 
             <div className="flex justify-between">
-              <dt className="text-muted-foreground">Error rate</dt>
-              <dd className="font-semibold">0.04%</dd>
+              <dt className="text-muted-foreground">Failed analyses</dt>
+              <dd className="font-semibold">{failedAnalyses}</dd>
             </div>
 
             <div className="flex justify-between">
-              <dt className="text-muted-foreground">Active sessions</dt>
-              <dd className="font-semibold">1,284</dd>
+              <dt className="text-muted-foreground">Activity logs 24h</dt>
+              <dd className="font-semibold">{apiCalls24h}</dd>
             </div>
 
             <div className="flex justify-between">
-              <dt className="text-muted-foreground">Queue depth</dt>
-              <dd className="font-semibold">12</dd>
+              <dt className="text-muted-foreground">Tenants</dt>
+              <dd className="font-semibold">{tenantUsage.length}</dd>
             </div>
           </dl>
         </div>
@@ -183,7 +352,7 @@ const UsagePage = () => {
             Per-tenant AI usage
           </h2>
           <p className="text-sm text-muted-foreground">
-            Companies loaded from Supabase. Usage counters are ready for AI logs.
+            Monthly AI usage calculated from feedback analysis records.
           </p>
         </div>
 

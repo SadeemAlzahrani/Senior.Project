@@ -83,8 +83,10 @@ if (profile.must_change_password) {
   return;
 }
 
+const company = (profile as any)?.companies;
+
 const needsMFA =
-  profile?.companies?.mfa_required === true &&
+  company?.mfa_required === true &&
   profile.role !== "super_admin";
 
 if (needsMFA) {
@@ -111,7 +113,7 @@ if (needsMFA) {
   }
 }
 
-navigate(roleHome(profile.role), { replace: true });
+navigate(roleHome(profile.role as any), { replace: true });
   };
   
   return (

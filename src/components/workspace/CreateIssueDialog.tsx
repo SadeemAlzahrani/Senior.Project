@@ -23,27 +23,33 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
-import { logActivity } from "@/lib/activityLogger";
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreated: () => void;
+  onCreated: () => void | Promise<void>;
+}
+
+interface ExistingFeedback {
+  id: string;
+  feedback_text: string | null;
+  recurring_count: number | null;
 }
 
 const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
   const { t } = useTranslation();
   const { user } = useAuth();
 
-  const [projects, setProjects] = useState<{ id: string; project_name: string }[]>([]);
+  const [projects, setProjects] = useState<
+    { id: string; project_name: string }[]
+  >([]);
+
   const [submitting, setSubmitting] = useState(false);
 
   const [form, setForm] = useState({
     issue_title: "",
     issue_description: "",
     project_id: "",
-    priority: "major",
-    category: "",
   });
 
   useEffect(() => {
@@ -56,19 +62,41 @@ const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
         q = q.eq("company_id", user.companyId);
       }
 
-      const { data } = await q;
+      const { data, error } = await q;
+
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+
       setProjects(data ?? []);
 
       if (data && data.length && !form.project_id) {
-        setForm((f) => ({ ...f, project_id: data[0].id }));
+        setForm((f) => ({
+          ...f,
+          project_id: data[0].id,
+        }));
       }
     };
 
     void load();
   }, [open, user, form.project_id]);
 
+  const resetForm = () => {
+    setForm((f) => ({
+      issue_title: "",
+      issue_description: "",
+      project_id: f.project_id,
+    }));
+  };
+
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    if (!user) {
+      toast.error("You must be logged in.");
+      return;
+    }
 
     if (!form.issue_title || !form.project_id) {
       toast.error("Title and project are required.");
@@ -78,56 +106,148 @@ const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
     setSubmitting(true);
 
     try {
-      const selectedProject = projects.find((p) => p.id === form.project_id);
+      const newFeedbackText = `${form.issue_title}\n\n${form.issue_description}`;
 
-      const { data: issue, error } = await (supabase as any)
-        .from("issues")
-        .insert({
+      const { data: existingFeedback, error: existingError } = await supabase
+        .from("feedback")
+        .select("id, feedback_text, recurring_count")
+        .eq("project_id", form.project_id)
+        .order("display_updated_at", { ascending: false });
+
+      if (existingError) throw existingError;
+
+      const response = await fetch("http://127.0.0.1:5000/api/analyze-feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
           project_id: form.project_id,
-          feedback_id: null,
-          assigned_engineer: null,
-          issue_status: "open",
-          severity: form.priority,
-        })
-        .select("id, project_id, issue_status, severity")
-        .single();
-
-      if (error) throw error;
-
-      if (user?.companyId) {
-        await logActivity({
-          companyId: user.companyId,
-          userId: user.id || null,
-          action: "created",
-          entityType: "issue",
-          entityId: issue.id,
-          description: `Created issue ${form.issue_title}`,
-          metadata: {
-            issue_title: form.issue_title,
-            issue_description: form.issue_description || null,
-            project_name: selectedProject?.project_name ?? null,
-            project_id: form.project_id,
-            severity: form.priority,
-            category: form.category || null,
-            status: "open",
-          },
-        });
-      }
-
-      toast.success("Issue created.");
-
-      setForm({
-        issue_title: "",
-        issue_description: "",
-        project_id: form.project_id,
-        priority: "major",
-        category: "",
+          title: form.issue_title,
+          description: form.issue_description,
+        }),
       });
 
+      const result = await response.json();
+
+      if (!result.success) {
+        throw new Error(result.error || "Feedback AI failed.");
+      }
+
+      const aiAnalysis = result.analysis;
+
+      const duplicateResponse = await fetch(
+        "http://127.0.0.1:5000/api/check-duplicate-feedback",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            new_feedback: newFeedbackText,
+            existing_feedback: existingFeedback ?? [],
+          }),
+        }
+      );
+
+      const duplicateResult = await duplicateResponse.json();
+
+      if (!duplicateResult.success) {
+        throw new Error(duplicateResult.error || "Duplicate check failed.");
+      }
+
+      if (duplicateResult.is_duplicate && duplicateResult.matched_issue_id) {
+        const feedbackList = (existingFeedback ??
+          []) as unknown as ExistingFeedback[];
+
+        const matched = feedbackList.find(
+          (item) => item.id === duplicateResult.matched_issue_id
+        );
+
+        const currentRecurringCount = Number(matched?.recurring_count ?? 0);
+        const newRecurringCount = currentRecurringCount + 1;
+
+        const updatedAiAnalysis = {
+          ...aiAnalysis,
+          recurring: true,
+          recurring_count: newRecurringCount,
+        };
+
+        const { error: updateFeedbackError } = await (
+          supabase.from("feedback") as any
+        )
+          .update({
+            recurring_count: newRecurringCount,
+            last_reported_at: new Date().toISOString(),
+            display_updated_at: new Date().toISOString(),
+            ai_analysis: updatedAiAnalysis,
+            priority: aiAnalysis?.priority ?? null,
+            category: aiAnalysis?.category ?? null,
+            ai_status: "analyzed",
+          })
+          .eq("id", duplicateResult.matched_issue_id);
+
+        if (updateFeedbackError) throw updateFeedbackError;
+
+        toast.success("Recurring issue detected. Existing issue updated.");
+
+        resetForm();
+        onOpenChange(false);
+        await onCreated();
+        return;
+      }
+
+      const { data: insertedFeedback, error: feedbackInsertError } = await (
+        supabase.from("feedback") as any
+      )
+        .insert({
+          project_id: form.project_id,
+          submitted_by: user.id,
+          feedback_text: newFeedbackText,
+          priority: aiAnalysis?.priority ?? null,
+          category: aiAnalysis?.category ?? null,
+          ai_analysis: aiAnalysis,
+          ai_status: "analyzed",
+          recurring_count: 0,
+          last_reported_at: null,
+          display_updated_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        })
+        .select("id")
+        .single();
+
+      if (feedbackInsertError) throw feedbackInsertError;
+
+      const feedbackId = insertedFeedback?.id;
+
+      if (!feedbackId) {
+        throw new Error("Feedback was created, but feedback ID was not returned.");
+      }
+
+      const { error: issueInsertError } = await (
+        supabase.from("issues") as any
+      ).insert({
+        project_id: form.project_id,
+        feedback_id: feedbackId,
+        assigned_engineer: null,
+        assigned_to: null,
+        severity: aiAnalysis?.priority ?? null,
+        issue_status: "pending_approval",
+        issue_approved: false,
+        reassignment_status: "none",
+        reassignment_reason: null,
+        created_at: new Date().toISOString(),
+      });
+
+      if (issueInsertError) throw issueInsertError;
+
+      toast.success("Issue created and sent for manager approval.");
+
+      resetForm();
       onOpenChange(false);
-      onCreated();
+      await onCreated();
     } catch (err) {
-      toast.error((err as Error).message || "Failed to create issue.");
+      toast.error((err as Error).message || "Issue creation failed.");
     } finally {
       setSubmitting(false);
     }
@@ -139,7 +259,8 @@ const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
         <DialogHeader>
           <DialogTitle>Create issue</DialogTitle>
           <DialogDescription>
-            Log a new compliance or quality issue.
+            Log a new compliance or quality issue. AI will analyze priority and
+            category, then the manager will approve it.
           </DialogDescription>
         </DialogHeader>
 
@@ -150,7 +271,10 @@ const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
               id="title"
               value={form.issue_title}
               onChange={(e) =>
-                setForm({ ...form, issue_title: e.target.value })
+                setForm({
+                  ...form,
+                  issue_title: e.target.value,
+                })
               }
               required
             />
@@ -162,58 +286,39 @@ const CreateIssueDialog = ({ open, onOpenChange, onCreated }: Props) => {
               id="desc"
               value={form.issue_description}
               onChange={(e) =>
-                setForm({ ...form, issue_description: e.target.value })
+                setForm({
+                  ...form,
+                  issue_description: e.target.value,
+                })
               }
-              rows={3}
+              rows={4}
+              required
             />
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>Project</Label>
-              <Select
-                value={form.project_id}
-                onValueChange={(v) => setForm({ ...form, project_id: v })}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select" />
-                </SelectTrigger>
-                <SelectContent>
-                  {projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.project_name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>Priority</Label>
-              <Select
-                value={form.priority}
-                onValueChange={(v) => setForm({ ...form, priority: v })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="critical">Critical</SelectItem>
-                  <SelectItem value="major">Major</SelectItem>
-                  <SelectItem value="minor">Minor</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="category">Category (optional)</Label>
-            <Input
-              id="category"
-              value={form.category}
-              onChange={(e) => setForm({ ...form, category: e.target.value })}
-              placeholder="e.g. Structural, MEP, Finishing"
-            />
+            <Label>Project</Label>
+            <Select
+              value={form.project_id}
+              onValueChange={(v) =>
+                setForm({
+                  ...form,
+                  project_id: v,
+                })
+              }
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="Select project" />
+              </SelectTrigger>
+
+              <SelectContent>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.project_name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <DialogFooter className="gap-2">

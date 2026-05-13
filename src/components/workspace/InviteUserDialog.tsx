@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
-
+import { createAuditLog } from "@/lib/audit";
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -57,6 +57,17 @@ const InviteUserDialog = ({ open, onOpenChange, onCreated }: Props) => {
       if (error) throw error;
       if ((data as { error?: string })?.error) throw new Error((data as { error: string }).error);
       toast.success(`${form.full_name} added to the workspace.`);
+      await createAuditLog({
+        tenant_id: user?.companyId ?? null,
+        user_id: user?.id ?? null,
+        action: "user_invited",
+        entity_type: "users",
+        description: `Invited ${form.full_name} (${form.role})`,
+        metadata: {
+          invited_email: form.email,
+          role: form.role,
+        },
+      });
       reset();
       onOpenChange(false);
       onCreated();
